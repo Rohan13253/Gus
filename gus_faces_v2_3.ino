@@ -23,7 +23,7 @@
 // ── Credentials ───────────────────────────────────────────────
 const char* WIFI_SSID  = "OnePlus Nord CE4";
 const char* WIFI_PASS  = "Rohan123";
-const char* WS_HOST    = "10.247.106.38"; // Update this if IP changes
+const char* WS_HOST    = "10.165.117.38";// Update this if IP changes
 const uint16_t WS_PORT = 8000;
 const char* WS_PATH    = "/ws/audio";
 
@@ -51,11 +51,12 @@ int           animFrame         = 0;
 #define MIC_SD    35
 #define MIC_PORT  I2S_NUM_0
 
+// ── Hardware pins (Updated to match the successful Hello test) ──
 #define SPK_BCLK  27
-#define SPK_LRC   14
-#define SPK_DIN   12
+#define SPK_LRC   32  // Was 14
+#define SPK_DIN   33  // Was 12
 #define SPK_PORT  I2S_NUM_1
-#define SPK_RATE  16000
+#define SPK_RATE  22050
 
 #define LED_R  4
 #define LED_G  16
@@ -69,6 +70,8 @@ int           animFrame         = 0;
 // ═══════════════════════════════════════════════════════════════
 #define RING_SIZE  (32 * 1024)   
 #define RING_MASK  (RING_SIZE - 1)
+#define PREBUFFER_BYTES 6400   // 200ms at 16kHz 16-bit mono
+volatile bool prebufferReady = false;
 
 static uint8_t        ring_buf[RING_SIZE];
 static volatile int   ring_head = 0;   
@@ -115,6 +118,18 @@ volatile unsigned long audioLastByteTime = 0;
 void audioTask(void* param) {
   for (;;) {
     int avail = ringAvailable();
+
+    // Wait for prebuffer cushion before starting playback
+    if (!prebufferReady) {
+      if (avail >= PREBUFFER_BYTES) {
+        prebufferReady = true;
+        Serial.println("[Audio] Prebuffer full — starting playback");
+      } else {
+        vTaskDelay(pdMS_TO_TICKS(2));
+        continue;  // Don't play anything yet
+      }
+    }
+
     if (avail >= PLAY_CHUNK) {
       int got = ringRead(play_chunk, PLAY_CHUNK);
       if (got > 0) {
@@ -123,24 +138,24 @@ void audioTask(void* param) {
         audioPlaying = true;
         audioLastByteTime = millis();
       }
-    } else if (avail > 0 && (millis() - audioLastByteTime > 80)) {
+    } else if (avail > 0 && millis() - audioLastByteTime > 80) {
+      // Drain tail end of the audio
       int got = ringRead(play_chunk, avail);
-      if (got > 0) {
-        size_t written = 0;
-        i2s_write(SPK_PORT, play_chunk, got, &written, portMAX_DELAY);
-        audioLastByteTime = millis();
-      }
+      size_t written = 0;
+      i2s_write(SPK_PORT, play_chunk, got, &written, portMAX_DELAY);
+      audioLastByteTime = millis();
+    } else if (audioPlaying && millis() - audioLastByteTime > 400) {
+      // End of speech
+      audioPlaying = false;
+      prebufferReady = false;  // Reset cushion for next sentence
+      size_t w = 0;
+      i2s_write(SPK_PORT, silence_chunk, sizeof(silence_chunk), &w, pdMS_TO_TICKS(10));
+      Serial.println("[Audio] Playback ended");
     } else {
-      if (audioPlaying && (millis() - audioLastByteTime > 400)) {
-        size_t w = 0;
-        i2s_write(SPK_PORT, silence_chunk, sizeof(silence_chunk), &w, pdMS_TO_TICKS(10));
-        audioPlaying = false;
-      }
-      vTaskDelay(pdMS_TO_TICKS(5));
+      vTaskDelay(pdMS_TO_TICKS(1));
     }
   }
 }
-
 // ═══════════════════════════════════════════════════════════════
 //  STATE OBJECTS & RGB LED
 // ═══════════════════════════════════════════════════════════════
@@ -413,12 +428,29 @@ void setupMicI2S() {
 
 void setupSpeakerI2S() {
   i2s_config_t cfg = {
-    .mode=(i2s_mode_t)(I2S_MODE_MASTER|I2S_MODE_TX), .sample_rate=SPK_RATE, .bits_per_sample=I2S_BITS_PER_SAMPLE_16BIT,
-    .channel_format=I2S_CHANNEL_FMT_ONLY_LEFT, .communication_format=I2S_COMM_FORMAT_STAND_I2S,
-    .intr_alloc_flags=ESP_INTR_FLAG_LEVEL1, .dma_buf_count=8, .dma_buf_len=64, .use_apll=false, .tx_desc_auto_clear=true, .fixed_mclk=0
+    .mode                 = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX),
+    .sample_rate          = 16000,
+    .bits_per_sample      = I2S_BITS_PER_SAMPLE_16BIT,
+    .channel_format       = I2S_CHANNEL_FMT_ONLY_RIGHT,
+    .communication_format = I2S_COMM_FORMAT_STAND_I2S,
+    .intr_alloc_flags     = ESP_INTR_FLAG_LEVEL1,
+    .dma_buf_count        = 8,
+    .dma_buf_len          = 512,
+    .use_apll             = false,
+    .tx_desc_auto_clear   = true,
+    .fixed_mclk           = 0
   };
-  i2s_pin_config_t pins={.bck_io_num=SPK_BCLK,.ws_io_num=SPK_LRC, .data_out_num=SPK_DIN,.data_in_num=I2S_PIN_NO_CHANGE};
-  i2s_driver_install(SPK_PORT,&cfg,0,NULL); i2s_set_pin(SPK_PORT,&pins);
+  
+  i2s_pin_config_t pins = {
+    .mck_io_num   = I2S_PIN_NO_CHANGE,
+    .bck_io_num   = SPK_BCLK,
+    .ws_io_num    = SPK_LRC,
+    .data_out_num = SPK_DIN,
+    .data_in_num  = I2S_PIN_NO_CHANGE
+  };
+  
+  i2s_driver_install(SPK_PORT, &cfg, 0, NULL);
+  i2s_set_pin(SPK_PORT, &pins);
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -448,7 +480,17 @@ void webSocketEvent(WStype_t type, uint8_t* payload, size_t length){
       break;
     }
     case WStype_BIN:
-      if(length>0){ ringWrite(payload,(int)length); audioLastByteTime=millis(); }
+      if (length > 0) {
+        // New stream starting — reset prebuffer
+        static unsigned long lastBinTime = 0;
+        if (millis() - lastBinTime > 500) {
+          prebufferReady = false;
+        }
+        lastBinTime = millis();
+        
+        ringWrite(payload, (int)length);
+        audioLastByteTime = millis();
+      }
       break;
   }
 }
@@ -474,12 +516,12 @@ void setup(){
   ledGreen();
 
   setupMicI2S(); setupSpeakerI2S();
-  xTaskCreatePinnedToCore(audioTask, "AudioPlayback", 4096, NULL, 5, NULL, 0);
+  xTaskCreatePinnedToCore(audioTask, "AudioPlayback", 4096, NULL, 22, NULL, 0);
 
   webSocket.begin(WS_HOST,WS_PORT,WS_PATH);
   webSocket.onEvent(webSocketEvent);
   webSocket.setReconnectInterval(3000);
-  webSocket.enableHeartbeat(15000,3000,2);
+  // webSocket.enableHeartbeat(15000,3000,2);
   
   Serial.println("[GUS] 🚀 Ready! Type TEST:all to see faces.");
 }
@@ -488,34 +530,59 @@ void loop(){
   webSocket.loop();   
   handleSerialTest(); 
   
-  unsigned long now=millis();
+  unsigned long now = millis();
 
-  if(!WiFi.isConnected()){ ledRed(); WiFi.reconnect(); delay(500); return; }
+  // 1. Connection Guard
+  if(WiFi.status() != WL_CONNECTED){ 
+    ledRed(); 
+    return; 
+  }
 
+  // 2. THE FIX: Smart I2S Management
+  // We ONLY read the mic if the speaker is silent. 
+  // We use '0' instead of 'portMAX_DELAY' so the code never freezes.
   if(wsConnected && !audioPlaying){
-    size_t got=0;
-    i2s_read(MIC_PORT,&mic_buf,MIC_BUF_SIZE,&got,portMAX_DELAY);
-    if(got>0) webSocket.sendBIN(mic_buf,got);
+    size_t got = 0;
+    i2s_read(MIC_PORT, &mic_buf, MIC_BUF_SIZE, &got, 0); // Timeout 0 is critical
+    if(got > 0) {
+      webSocket.sendBIN(mic_buf, got);
+    }
   }
 
-  static bool wasSpeaking=false;
-  if(wasSpeaking && !audioPlaying && currentEmotion==EMO_SPEAKING){
-    currentEmotion=restingEmotion;
+  // 3. Emotion Reset Logic
+  static bool wasSpeaking = false;
+  if(wasSpeaking && !audioPlaying && currentEmotion == EMO_SPEAKING){
+    currentEmotion = restingEmotion;
   }
-  wasSpeaking=audioPlaying;
+  wasSpeaking = audioPlaying;
 
-  if(now-lastSensorUpdate>5000){
-    sensors_event_t h,t; aht.getEvent(&h,&t);
+  // 4. Sensor Updates (Non-blocking)
+  if(now - lastSensorUpdate > 5000){
+    sensors_event_t h, t; 
+    aht.getEvent(&h, &t);
     StaticJsonDocument<128> doc;
-    doc["type"]="sensor_data"; doc["temp"]=t.temperature; doc["hum"]=h.relative_humidity;
-    String out; serializeJson(doc,out); webSocket.sendTXT(out);
-    lastSensorUpdate=now;
+    doc["type"] = "sensor_data"; 
+    doc["temp"] = t.temperature; 
+    doc["hum"] = h.relative_humidity;
+    String out; 
+    serializeJson(doc, out); 
+    webSocket.sendTXT(out);
+    lastSensorUpdate = now;
   }
 
-  if(now-animFrameTimer>350){ animFrameTimer=now; animFrame++; }
+  // 5. Animation Timing
+  if(now - animFrameTimer > 350){ 
+    animFrameTimer = now; 
+    animFrame++; 
+  }
 
-  bool anim=(isAnimating||currentEmotion==EMO_THINKING||currentEmotion==EMO_LISTENING||currentEmotion==EMO_SPEAKING||currentEmotion==EMO_ALARM);
-  if(anim) drawEmotion(currentEmotion,animFrame); else drawEmotionWithBlink(currentEmotion,animFrame);
+  // 6. Face Rendering
+  bool anim = (isAnimating || currentEmotion == EMO_THINKING || 
+               currentEmotion == EMO_LISTENING || currentEmotion == EMO_SPEAKING || 
+               currentEmotion == EMO_ALARM);
+               
+  if(anim) drawEmotion(currentEmotion, animFrame); 
+  else drawEmotionWithBlink(currentEmotion, animFrame);
 
   updateLED();
 }
