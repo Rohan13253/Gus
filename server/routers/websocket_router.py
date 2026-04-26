@@ -1,93 +1,75 @@
 """
-WebSocket Router for real-time audio streaming.
-Handles "/ws/audio" connection from ESP32; text commands and binary audio.
-
-v2 additions:
-  - Emotion engine integration (sends set_emotion packets to ESP32)
-  - Binary PCM audio pushed back to ESP32 for MAX98357A speaker playback
-  - Per-connection session state (no more global waiting_for_age)
-  - Sensor data → emotion temperature mapping
+WebSocket Router — Gus v2.4
+Fixes vs previous version:
+  1. text_to_pcm() is sync (gTTS blocks) — wrapped in asyncio.to_thread
+  2. send_audio_to_esp() no longer awaits a bytes object
+  3. sensor_data handled correctly in CASE B
+  4. All blocking calls (Whisper, LLM, TTS) run in thread pool
+  5. finally block ensures connection always removed from active list
 """
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
-from typing import List, Optional
+from typing import List
 import json
 import re
 import wave
-from gtts import gTTS
-from pydub import AudioSegment
 import io
 import asyncio
+
+from gtts import gTTS
+from pydub import AudioSegment
 
 from server.services.ai_engine import get_ai_engine
 from server.services.hardware_bridge import execute_frontend_command, get_hardware_bridge
 from server.services.transcriber import Transcriber
 from server.services.audio_processor import AudioProcessor
-from server.services.emotion_engine import GusEmotionEngine   # ← NEW
+from server.services.emotion_engine import GusEmotionEngine
 
 router = APIRouter()
 active_connections: List[WebSocket] = []
 
-brain      = get_ai_engine()
+brain       = get_ai_engine()
 transcriber = Transcriber()
 bridge      = get_hardware_bridge()
 processor   = AudioProcessor(sample_rate=16000, channels=1, bit_depth=16)
 
 
 # ═══════════════════════════════════════════════════════════════
-#  TTS → PCM helper
-#  Converts text to raw 16-bit 16kHz mono PCM bytes that the
-#  MAX98357A can play directly.
-#
-#  If you are using piper-tts or another local TTS:
-#    pip install piper-tts
-#  If you are using gTTS / ElevenLabs, swap the body of this
-#  function — the interface stays the same.
+#  TTS  —  SYNC function, run via asyncio.to_thread
 # ═══════════════════════════════════════════════════════════════
 
-async def text_to_pcm(text: str):
-    try:
-        # 1. Get MP3 from Google TTS
-        tts = gTTS(text=text, lang='en', tld='co.in') # 'co.in' gives him an Indian accent!
-        mp3_io = io.BytesIO()
-        tts.write_to_fp(mp3_io)
-        mp3_io.seek(0)
-        
-        # 2. Convert MP3 to Raw 16-bit 16kHz Mono PCM for the ESP32
-        audio = AudioSegment.from_file(mp3_io, format="mp3")
-        audio = audio.set_frame_rate(16000).set_channels(1).set_sample_width(2)
-        
-        
-        return audio.raw_data
-    except Exception as e:
-        print(f"[TTS] Error: {e}")
-        return None
-
-
+def _sync_text_to_pcm(text: str) -> bytes:
+    tts = gTTS(text=text, lang='en', tld='co.in')
+    mp3_io = io.BytesIO()
+    tts.write_to_fp(mp3_io)
+    mp3_io.seek(0)
+    
+    audio = AudioSegment.from_file(mp3_io, format="mp3")
+    # Clean Mono, 16kHz
+    audio = audio.set_frame_rate(16000).set_channels(1).set_sample_width(2)
+    audio = audio.normalize()
+    return audio.raw_data 
 
 async def send_audio_to_esp(websocket: WebSocket, text: str):
-    """
-    Convert text to PCM and stream it back to the ESP32 as binary WebSocket frames.
-    The ESP32's MAX98357A will play it via I2S.
-    Sends in 512-byte chunks to match the ESP32 DMA buffer size.
-    """
-    pcm = await text_to_pcm(text)
+    pcm = await asyncio.to_thread(_sync_text_to_pcm, text)
     if not pcm:
-        # No TTS available — server-side fallback (dashboard or bridge)
-        await bridge.send_command("SAY", text)
         return
 
-    CHUNK = 512
+    # Send 32ms of audio (1024 bytes) every 25ms. 
+    # This naturally builds a healthy buffer on the ESP32!
+    CHUNK = 1024
     total_sent = 0
     for i in range(0, len(pcm), CHUNK):
         chunk = pcm[i:i + CHUNK]
-        await websocket.send_bytes(chunk)
-        total_sent += len(chunk)
-        await asyncio.sleep(0.030)   # yield to event loop between chunks
+        try:
+            await websocket.send_bytes(chunk)
+            total_sent += len(chunk)
+            await asyncio.sleep(0.025) 
+        except Exception as e:
+            print(f"⚠️ Stream interrupted: {e}")
+            break
 
-    print(f"[TTS] ✅ Sent {total_sent} bytes of audio to ESP32 for '{text[:40]}...'")
-
-
+    print(f"[TTS] ✅ Sent {total_sent} bytes to ESP32.")
 # ═══════════════════════════════════════════════════════════════
 #  WebSocket endpoint
 # ═══════════════════════════════════════════════════════════════
@@ -98,13 +80,10 @@ async def websocket_audio_endpoint(websocket: WebSocket):
     active_connections.append(websocket)
     print(f"✅ Client Connected: {websocket.client}")
 
-    # ── Per-connection session state (fixes the global variable bug) ──
-    waiting_for_age = False
-    emotion = GusEmotionEngine()   # each connection gets its own instance
-
-    # ── VAD audio buffer ──
-    audio_buffer  = bytearray()
-    silence_frames = 0
+    waiting_for_age    = False
+    emotion            = GusEmotionEngine()
+    audio_buffer       = bytearray()
+    silence_frames     = 0
     MAX_SILENCE_FRAMES = 25
     MIN_AUDIO_BYTES    = 16000
 
@@ -112,17 +91,16 @@ async def websocket_audio_endpoint(websocket: WebSocket):
         while True:
             data = await websocket.receive()
 
-            # ── CASE A: Binary Audio from mic ────────────────────────
+            # ── CASE A: Binary audio from mic ────────────────────────
             if "bytes" in data:
                 chunk = data["bytes"]
 
                 try:
-                    _, metadata   = processor.process_audio_chunk(chunk)
-                    is_silence    = metadata["is_silence"]
+                    _, metadata = processor.process_audio_chunk(chunk)
+                    is_silence  = metadata["is_silence"]
                 except Exception:
                     is_silence = False
 
-                # First non-silent chunk → show LISTENING emotion
                 if not is_silence and len(audio_buffer) == 0:
                     await websocket.send_json(emotion.on_user_speaking())
 
@@ -138,7 +116,6 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                     if len(audio_buffer) > MIN_AUDIO_BYTES:
                         print(f"🎙️  Utterance complete — {len(audio_buffer)} bytes")
 
-                        # Convert raw PCM → WAV for Whisper
                         wav_io = io.BytesIO()
                         with wave.open(wav_io, 'wb') as wf:
                             wf.setnchannels(1)
@@ -147,16 +124,15 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                             wf.writeframes(bytes(audio_buffer))
                         wav_data = wav_io.getvalue()
 
-                        text = transcriber.transcribe_audio(wav_data)
+                        text = await asyncio.to_thread(
+                            transcriber.transcribe_audio, wav_data
+                        )
 
-                        if text:
+                        if text and len(text.strip()) > 1:
                             print(f"🎤 Voice Heard: {text}")
                             lower_text = text.lower()
-
-                            # Show THINKING while we compute a response
                             await websocket.send_json(emotion.on_thinking())
 
-                            # ── 1. Waiting for age ────────────────
                             if waiting_for_age:
                                 age_match = re.search(r"\d+", lower_text)
                                 if age_match:
@@ -176,7 +152,6 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                                     await websocket.send_json(emotion.on_speaking())
                                     await send_audio_to_esp(websocket, response_text)
 
-                            # ── 2. Mode: Child ────────────────────
                             elif "child mode" in lower_text or "kids mode" in lower_text or "junior" in lower_text:
                                 print("🤖 Intent: CHILD MODE")
                                 if brain.user_age:
@@ -194,7 +169,6 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                                     await websocket.send_json(emotion.on_speaking())
                                     await send_audio_to_esp(websocket, response_text)
 
-                            # ── 3. Mode: Study ────────────────────
                             elif "study" in lower_text or "focus" in lower_text:
                                 print("🤖 Intent: STUDY")
                                 waiting_for_age = False
@@ -206,7 +180,6 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                                 await websocket.send_json(emotion.on_speaking())
                                 await send_audio_to_esp(websocket, response_text)
 
-                            # ── 4. Mode: Alarm ────────────────────
                             elif "alarm" in lower_text or "emergency" in lower_text or "security" in lower_text:
                                 print("🤖 Intent: ALARM")
                                 waiting_for_age = False
@@ -220,7 +193,6 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                                 await websocket.send_json(emotion.on_speaking())
                                 await send_audio_to_esp(websocket, response_text)
 
-                            # ── 5. Mode: Normal ───────────────────
                             elif "normal" in lower_text or "relax" in lower_text:
                                 print("🤖 Intent: NORMAL")
                                 waiting_for_age = False
@@ -232,35 +204,39 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                                 await websocket.send_json(emotion.on_speaking())
                                 await send_audio_to_esp(websocket, response_text)
 
-                            # ── 6. General AI response ────────────
                             else:
-                                ai_response = brain.process_user_input(text)
+                                ai_response = await asyncio.to_thread(
+                                    brain.process_user_input, text
+                                )
                                 print(f"💡 AI Says: {ai_response}")
-
-                                # Classify emotion from response text
                                 await websocket.send_json(emotion.from_response(ai_response))
                                 await websocket.send_json({"type": "ai_response", "text": ai_response})
-
-                                # Animate speaking mouth while audio plays
                                 await websocket.send_json(emotion.on_speaking())
                                 await send_audio_to_esp(websocket, ai_response)
-
-                                # Restore resting emotion after speaking
                                 await websocket.send_json(emotion.on_mode_change(brain.current_mode))
 
                     audio_buffer.clear()
                     silence_frames = 0
 
-            # ── CASE B: Text / JSON from frontend ────────────────────
+            # ── CASE B: Text / JSON ──────────────────────────────────
             elif "text" in data:
                 raw_text = data["text"]
                 print(f"📩 Text received: {raw_text}")
+
                 try:
-                    message = json.loads(raw_text)
+                    message  = json.loads(raw_text)
                     msg_type = message.get("type", "")
 
-                    if msg_type == "command":
-                        cmd_type = message.get("command")
+                    if msg_type == "sensor_data":
+                        temp = float(message.get("temp", 25.0))
+                        hum  = float(message.get("hum",  50.0))
+                        print(f"[Sensor] 🌡  {temp:.1f}°C  💧 {hum:.0f}%")
+                        emo_packet = emotion.from_temperature(temp)
+                        if emo_packet:
+                            await websocket.send_json(emo_packet)
+
+                    elif msg_type == "command":
+                        cmd_type = message.get("command", "")
                         if cmd_type == "study_mode":
                             waiting_for_age = False
                             await bridge.send_command("LED", "BLUE")
@@ -285,15 +261,10 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                             await websocket.send_json(emotion.on_mode_change("privacy"))
                         await websocket.send_json({"status": "ack", "msg": "Command Executed"})
 
-                    elif msg_type == "sensor_data":
-                        # Temperature → sleepiness emotion
-                        temp = message.get("temp", 25.0)
-                        emo_packet = emotion.from_temperature(temp)
-                        if emo_packet:
-                            await websocket.send_json(emo_packet)
-
                 except json.JSONDecodeError:
-                    ai_response = brain.process_user_input(raw_text)
+                    ai_response = await asyncio.to_thread(
+                        brain.process_user_input, raw_text
+                    )
                     await websocket.send_json(emotion.from_response(ai_response))
                     await websocket.send_json({"type": "ai_response", "text": ai_response})
                     await websocket.send_json(emotion.on_speaking())
@@ -301,10 +272,10 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                     await websocket.send_json(emotion.on_mode_change(brain.current_mode))
 
     except WebSocketDisconnect:
-        if websocket in active_connections:
-            active_connections.remove(websocket)
         print(f"❌ Client Disconnected: {websocket.client}")
     except Exception as e:
         print(f"⚠️ WebSocket error: {e}")
+    finally:
+        # Always clean up — even if an unexpected exception fires
         if websocket in active_connections:
             active_connections.remove(websocket)
