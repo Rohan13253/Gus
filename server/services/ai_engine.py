@@ -69,10 +69,14 @@ class AIEngine:
         real_world_context = world.get_full_context()
 
         # STEP C: Combined system message
+        # THE FIX: Added the "CRITICAL HARDWARE CONSTRAINT" to force brief, Alexa-style responses.
         system_message = (
             f"[SYSTEM] {base_personality}\n"
             f"[CONTEXT] {real_world_context}\n"
             f"User Age: {self.user_age if self.user_age else 'Unknown'}\n"
+            "[CRITICAL HARDWARE CONSTRAINT] You are a voice assistant speaking through a microcontroller. "
+            "You MUST keep your answers extremely brief and conversational. "
+            "NEVER speak more than 2 short sentences. Do NOT use bullet points or long lists.\n"
             "[USER] Rohan"
         )
 
@@ -88,7 +92,8 @@ class AIEngine:
                     {"role": "user", "content": user_text},
                 ],
                 temperature=0.7,
-                max_tokens=150,
+                # THE FIX 2: Lowered max_tokens from 150 to 80 to physically cut off rambling
+                max_tokens=80, 
             )
             return completion.choices[0].message.content
         except Exception as e:

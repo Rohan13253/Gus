@@ -5,6 +5,7 @@ from enum import Enum
 from typing import Optional
 
 class Emotion(str, Enum):
+    IDLE       = "EMO_IDLE"       # ADDED: The true default resting face
     HAPPY      = "EMO_HAPPY"
     EXCITED    = "EMO_EXCITED"
     THINKING   = "EMO_THINKING"
@@ -14,16 +15,13 @@ class Emotion(str, Enum):
     SAD        = "EMO_SAD"
     SPEAKING   = "EMO_SPEAKING"
     STUDY      = "EMO_STUDY"
-    FOCUSED    = "EMO_FOCUSED"
     CHILD      = "EMO_CHILD"
-    PLAYFUL    = "EMO_PLAYFUL"
     ALARM      = "EMO_ALARM"
     ALERT      = "EMO_ALERT"
     PRIVACY    = "EMO_PRIVACY"
-    NORMAL     = "EMO_NORMAL"
 
 MODE_DEFAULT_EMOTION: dict[str, Emotion] = {
-    "normal":  Emotion.HAPPY,
+    "normal":  Emotion.IDLE,      # Changed to use the IDLE face
     "study":   Emotion.STUDY,
     "child":   Emotion.CHILD,
     "alarm":   Emotion.ALARM,
@@ -35,23 +33,24 @@ _RULES: list[tuple[list[str], Emotion]] = [
     (["warning", "caution", "careful", "alert"], Emotion.ALERT),
     (["let me think", "hmm", "interesting", "one moment", "calculating", "processing"], Emotion.THINKING),
     (["i'm not sure", "i'm confused", "unclear", "could you clarify", "what do you mean"], Emotion.CONFUSED),
-    (["sorry to hear", "that's tough", "i'm sorry", "sad", "unfortunately"], Emotion.SAD),
+    # Removed "i'm sorry" and "unfortunately" so Gus doesn't look sad when just apologizing!
+    (["sad", "that's tough", "heartbreaking", "terrible news"], Emotion.SAD), 
     (["wow", "amazing", "incredible", "fantastic", "excellent", "great job", "congratulations"], Emotion.EXCITED),
-    (["hehe", "haha", "fun", "play", "game", "story", "let's play", "yay"], Emotion.PLAYFUL),
+    (["hehe", "haha", "fun", "play", "game", "story", "let's play", "yay"], Emotion.CHILD),
     (["go on", "tell me more", "i'm listening", "please continue"], Emotion.LISTENING),
     (["sleep", "goodnight", "rest", "relax", "take it easy", "i'm tired"], Emotion.SLEEPY),
-    (["the answer is", "by definition", "according to", "formula", "equation", "theorem"], Emotion.FOCUSED),
+    (["the answer is", "by definition", "according to", "formula", "equation", "theorem"], Emotion.STUDY),
     (["hello", "hi", "hey", "good morning", "good afternoon", "welcome", "happy", "glad"], Emotion.HAPPY),
 ]
 
 class GusEmotionEngine:
     def __init__(self) -> None:
         self.current_mode: str = "normal"
-        self.current_emotion: Emotion = Emotion.HAPPY
+        self.current_emotion: Emotion = Emotion.IDLE
 
     def on_mode_change(self, mode: str) -> dict:
         self.current_mode = mode
-        emotion = MODE_DEFAULT_EMOTION.get(mode, Emotion.NORMAL)
+        emotion = MODE_DEFAULT_EMOTION.get(mode, Emotion.IDLE)
         self.current_emotion = emotion
         return self._packet(emotion, animate=True)
 
@@ -70,10 +69,16 @@ class GusEmotionEngine:
         return self._packet(emotion)
 
     def from_temperature(self, temp_c: float) -> Optional[dict]:
-        if temp_c >= 32:
-            new_emo = Emotion.SLEEPY
+        """
+        Dynamically changes Gus's face based on room temperature.
+        """
+        if temp_c < 28.0:
+            new_emo = Emotion.SLEEPY  # Cold room = Cozy/Sleepy
+        elif temp_c >= 34.0:
+            new_emo = Emotion.ALERT   # Very hot room = Alert/Sweaty
         else:
-            return None
+            new_emo = Emotion.IDLE    # Normal temp = Standard resting face
+            
         if new_emo != self.current_emotion:
             self.current_emotion = new_emo
             return self._packet(new_emo)
@@ -84,7 +89,7 @@ class GusEmotionEngine:
         for keywords, emotion in _RULES:
             if any(kw in lower for kw in keywords):
                 return emotion
-        return MODE_DEFAULT_EMOTION.get(self.current_mode, Emotion.HAPPY)
+        return MODE_DEFAULT_EMOTION.get(self.current_mode, Emotion.IDLE)
 
     @staticmethod
     def _packet(emotion: Emotion, animate: bool = False) -> dict:
