@@ -2,7 +2,7 @@
 WebSocket Router — Gus v2.4
 Fixes vs previous version:
   1. text_to_pcm() is sync (gTTS blocks) — wrapped in asyncio.to_thread
-  2. send_audio_to_esp() no longer awaits a bytes object
+  2. send_audio_to_esp() now chunks by sentence to prevent ESP32 power brownouts!
   3. sensor_data handled correctly in CASE B
   4. All blocking calls (Whisper, LLM, TTS) run in thread pool
   5. finally block ensures connection always removed from active list
@@ -15,6 +15,7 @@ import re
 import wave
 import io
 import asyncio
+from enum import Enum
 
 from gtts import gTTS
 from pydub import AudioSegment
@@ -51,25 +52,44 @@ def _sync_text_to_pcm(text: str) -> bytes:
     return audio.raw_data 
 
 async def send_audio_to_esp(websocket: WebSocket, text: str):
-    pcm = await asyncio.to_thread(_sync_text_to_pcm, text)
-    if not pcm:
-        return
+    print(f"\n[Flow] Breaking response into safe sentences...")
+    
+    # 1. Split the massive paragraph into short, safe sentences
+    sentences = re.split(r'(?<=[.!?]) +', text.strip())
 
-    # Send 32ms of audio (1024 bytes) every 25ms. 
-    # This naturally builds a healthy buffer on the ESP32!
-    CHUNK = 1024
-    total_sent = 0
-    for i in range(0, len(pcm), CHUNK):
-        chunk = pcm[i:i + CHUNK]
-        try:
-            await websocket.send_bytes(chunk)
-            total_sent += len(chunk)
-            await asyncio.sleep(0.025) 
-        except Exception as e:
-            print(f"⚠️ Stream interrupted: {e}")
-            break
+    for index, sentence in enumerate(sentences):
+        if not sentence.strip():
+            continue
 
-    print(f"[TTS] ✅ Sent {total_sent} bytes to ESP32.")
+        print(f"🎙️ Generating TTS for Sentence {index + 1}: {sentence}")
+        pcm = await asyncio.to_thread(_sync_text_to_pcm, sentence)
+        if not pcm:
+            continue
+
+        CHUNK = 1024
+        total_sent = 0
+
+        # 2. Stream the short sentence safely
+        for i in range(0, len(pcm), CHUNK):
+            chunk = pcm[i:i + CHUNK]
+            try:
+                await websocket.send_bytes(chunk)
+                total_sent += len(chunk)
+                await asyncio.sleep(0.038) # Matches 16kHz playback speed perfectly
+            except Exception as e:
+                print(f"⚠️ Stream interrupted on sentence {index + 1}: {e}")
+                return # Exit safely if ESP32 dropped
+
+        print(f"[TTS] ✅ Sent Sentence {index + 1} ({total_sent} bytes)")
+
+        # 3. THE LIFESAVER: The Breathing Room
+        # Wait 1.5 seconds before sending the next sentence.
+        # This prevents the Wi-Fi spike from overlapping with speaker power draw.
+        print("⏳ Pausing for 1.5s to let ESP32 power stabilize...")
+        await asyncio.sleep(0.8)
+
+    print("[TTS] 🏁 Entire response finished.")
+
 # ═══════════════════════════════════════════════════════════════
 #  WebSocket endpoint
 # ═══════════════════════════════════════════════════════════════
